@@ -5,6 +5,7 @@ from scipy.spatial import cKDTree
 
 
 def voxel_corepoints(xyz, voxel=0.25):
+# def voxel_corepoints(xyz, voxel=0.1):
     """每个平面格保留第一个点，作为 M3C2 核心点。"""
     if len(xyz) == 0:
         return xyz

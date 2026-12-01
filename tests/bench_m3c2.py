@@ -203,7 +203,7 @@ def main():
             f"{a['rmse']:7.4f} {a['detect']:6.3f} {a['stable_robust']:7.4f} {a['fpr']:6.3f} "
             f"{a['lod']:7.4f} {a['samples']:6.1f}"
         )
-    print("\n整条流程一次：密度 40 pts/m²，种子 0，默认 IPTD + 配准 + M3C2")
+    print("\n整条流程一次：密度 40 pts/m²，种子 0，默认 CSF + 配准 + M3C2")
     pipe = run_pipeline(40.0, 0)
     p, s = pipe["patch"], pipe["stable"]
     print(f"wall {pipe['seconds']:.2f} s  timings {pipe['timings']}")
