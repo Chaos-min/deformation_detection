@@ -89,38 +89,57 @@ def propagate_to_points(points, corepoints, deformation, lod, significant, max_d
     return out_d, out_l, out_s
 
 
-def choose_vmax(deformation, significant, vmin=0.10):
-    """默认取显著形变绝对值的 98% 分位，且不小于 vmin。"""
-    v = np.abs(deformation[significant & np.isfinite(deformation)])
-    if len(v) == 0:
-        return float(vmin)
-    return float(max(vmin, np.percentile(v, 98)))
+# 热图 RGB 的色尺。页面可改用 0.05 / 1 / 5，同一时间序列必须同一档。
+DEFAULT_VMAX = 0.20
+# 留下一点色相，避免被看成无数据。发灰只表示没过该点检测限。
+SAT_MIN = 0.35
 
 
-def colorize(deformation, significant, vmax, no_data_mask=None):
-    """返回 uint8 RGB。显著：RdBu_r；不显著白；无数据深灰。"""
+def colorize(deformation, lod, vmax, significant=None, no_data_mask=None):
+    """返回 uint8 RGB。色相和深浅 = d/vmax；没过该点 LoD 则降低饱和度。无数据深灰。"""
     import matplotlib.cm as cm
 
+    deformation = np.asarray(deformation, float)
+    lod = np.asarray(lod, float)
     n = len(deformation)
-    rgb = np.full((n, 3), 255, np.uint8)  # 默认白 = 不显著
+    rgb = np.full((n, 3), 255, np.uint8)
     if no_data_mask is None:
         no_data_mask = ~np.isfinite(deformation)
+    no_data_mask = np.asarray(no_data_mask, bool)
     rgb[no_data_mask] = (80, 80, 80)
 
-    mask = significant & np.isfinite(deformation) & ~no_data_mask
-    if mask.any() and vmax > 0:
-        t = np.clip(deformation[mask] / vmax, -1.0, 1.0)
-        try:
-            cmap = __import__("matplotlib").colormaps["RdBu_r"]
-        except (AttributeError, KeyError):
-            cmap = cm.get_cmap("RdBu_r")
-        colors = np.asarray(cmap((t + 1.0) * 0.5))[:, :3]
-        rgb[mask] = (np.clip(colors, 0, 1) * 255).astype(np.uint8)
+    mask = np.isfinite(deformation) & ~no_data_mask
+    if not mask.any() or not (vmax > 0):
+        return rgb
+
+    t = np.clip(deformation[mask] / vmax, -1.0, 1.0)
+    try:
+        cmap = __import__("matplotlib").colormaps["RdBu_r"]
+    except (AttributeError, KeyError):
+        cmap = cm.get_cmap("RdBu_r")
+    colors = np.asarray(cmap((t + 1.0) * 0.5))[:, :3]
+
+    d = deformation[mask]
+    level = lod[mask]
+    credibility = np.zeros(d.shape, float)
+    usable = np.isfinite(level) & (level > 0)
+    credibility[usable] = np.clip(np.abs(d[usable]) / level[usable], 0.0, 1.0)
+    zero_level = np.isfinite(level) & (level == 0)
+    credibility[zero_level] = np.abs(d[zero_level]) > 0
+    if significant is not None:
+        sig = np.asarray(significant, bool)[mask]
+        unreliable = (~sig) & np.isfinite(level) & (np.abs(d) > level)
+        credibility[unreliable] = 0.0
+
+    sat = SAT_MIN + (1.0 - SAT_MIN) * credibility
+    gray = colors.mean(axis=1, keepdims=True)
+    colors = gray + sat[:, None] * (colors - gray)
+    rgb[mask] = (np.clip(colors, 0, 1) * 255).astype(np.uint8)
     return rgb
 
 
 def write_colorbar(path, vmax, lod_median=None):
-    """写出距离-颜色对应条。冷暖从各点自己的检测限开始；虚线标出检测限中位数。"""
+    """满色线性色标。虚线是检测限中位数：饱和度在此处达到最大。"""
     import os
     import matplotlib
 
@@ -136,22 +155,30 @@ def write_colorbar(path, vmax, lod_median=None):
             font = font_manager.FontProperties(fname=fp)
             break
 
-    fig, ax = plt.subplots(figsize=(8, 1.8))
+    use_cm = vmax <= DEFAULT_VMAX + 1e-9
+    scale = 100.0 if use_cm else 1.0
+    unit = "厘米" if use_cm else "米"
+    half = vmax * scale
+    note = "深浅是累计位移；发灰是没过该点检测限，灰色不能跨期比大小"
+
+    fig, ax = plt.subplots(figsize=(8, 2.2))
     gradient = np.linspace(-vmax, vmax, 256).reshape(1, -1)
-    ax.imshow(gradient, aspect="auto", cmap="RdBu_r", norm=Normalize(-vmax, vmax), extent=[-vmax, vmax, 0, 1])
+    ax.imshow(
+        gradient, aspect="auto", cmap="RdBu_r", norm=Normalize(-vmax, vmax), extent=[-half, half, 0, 1]
+    )
     ax.set_yticks([])
-    ax.set_xlabel("沿法线的形变（米）：暖色上升，冷色沉降", fontproperties=font)
-    if lod_median is not None and np.isfinite(lod_median) and lod_median < vmax:
-        for x in (-lod_median, lod_median):
-            ax.axvline(x, color="k", lw=0.8, ls="--")
-        ax.set_title(
-            f"虚线为检测限中位数 {lod_median:.3f} m\n",
-            # f"颜色在 ±{vmax:.3f} m 饱和",
-            fontproperties=font,
-        )
+    ax.set_xlabel(f"相对首期的累计法向位移（{unit}）：暖色上升，冷色沉降", fontproperties=font)
+    shown = None if lod_median is None or not np.isfinite(lod_median) else lod_median * scale
+    prec = None if shown is None else (f"{shown:.1f}" if use_cm else f"{shown:.3f}")
+    if prec is not None and 0 < lod_median < vmax:
+        x = lod_median * scale
+        for tick in (-x, x):
+            ax.axvline(tick, color="k", lw=0.8, ls="--")
+        ax.set_title(f"虚线为检测限中位数 {prec} {unit}，饱和度在此处达到最大\n{note}", fontproperties=font)
+    elif prec is not None and lod_median >= vmax:
+        ax.set_title(f"检测限中位数 {prec} {unit}，落在色尺外\n{note}", fontproperties=font)
     else:
-        # ax.set_title(f"颜色在 ±{vmax:.3f} m 饱和", fontproperties=font)
-        ax.set_title(f"检测限 {lod_median:.3f} m 为空值", fontproperties=font)
+        ax.set_title(note, fontproperties=font)
     fig.tight_layout()
     fig.savefig(path, dpi=120)
     plt.close(fig)

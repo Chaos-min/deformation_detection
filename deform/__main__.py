@@ -14,7 +14,7 @@ def main(argv=None):
     p.add_argument("--roi", required=True, help="mountain_roi.json")
     p.add_argument("--out", required=True, help="输出目录")
     p.add_argument("--buffer", type=float, default=50.0, help="RoI 外扩缓冲带（米）")
-    p.add_argument("--vmax", type=float, default=None, help="热图色标半幅（米），默认自动")
+    p.add_argument("--vmax", type=float, default=None, help="热图 RGB 的色尺，默认 0.20")
     p.add_argument("--params", default=None, help="参数覆盖 JSON")
     p.add_argument("--stages", action="store_true", help="额外写出各阶段点云到 <out>/<id>/stages/")
     p.add_argument("--ground", choices=("iptd", "tfmptd", "csf"), default="csf",

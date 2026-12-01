@@ -115,10 +115,36 @@ def test_m3c2_recovers_10cm_uplift_and_colorize_sign():
     # 稳定区显著比例不应过高
     assert significant[~in_patch].mean() < 0.2
 
-    rgb = colorize(deformation, significant, vmax=0.15)
+    rgb = colorize(deformation, lod, 0.15, significant)
     pos = significant & (deformation > 0)
     if pos.any():
         assert rgb[pos, 0].mean() > rgb[pos, 2].mean(), "正值应偏暖色（红 > 蓝）"
+
+
+def _chroma(rgb):
+    row = np.asarray(rgb, int)
+    return int(row.max() - row.min())
+
+
+def test_colorize_scale_is_meters_and_lod_only_drops_saturation():
+    from deform.change import colorize
+
+    full = colorize(np.array([0.10]), np.array([0.02]), 0.20, np.array([True]))
+    also_full = colorize(np.array([0.10]), np.array([0.09]), 0.20, np.array([True]))
+    faint = colorize(np.array([0.10]), np.array([0.50]), 0.20, np.array([False]))
+    unreliable = colorize(np.array([0.30]), np.array([0.05]), 0.20, np.array([False]))
+    trusted = colorize(np.array([0.30]), np.array([0.05]), 0.20, np.array([True]))
+    wide = colorize(np.array([0.10]), np.array([0.01]), 1.0, np.array([True]))
+    empty = colorize(np.array([np.nan]), np.array([np.nan]), 0.20)
+
+    assert np.array_equal(full, also_full), "过了各自的 LoD 后，同一米数应是同一颜色"
+    assert _chroma(full) > _chroma(faint), "没过 LoD 应发灰"
+    assert full[0, 0] > full[0, 2], "正值应偏红"
+    assert faint[0, 0] > faint[0, 2], "发灰后仍能看出上升"
+    assert _chroma(trusted) > _chroma(unreliable), "样本不足的大数不能涂成纯色"
+    # RdBu 靠近 0 时三通道都高，更宽的色尺红蓝差更小，不能比红色通道的绝对值
+    assert int(full[0, 0]) - int(full[0, 2]) > int(wide[0, 0]) - int(wide[0, 2])
+    assert tuple(empty[0]) == (80, 80, 80)
 
 
 def _write_xyz_las(path, xyz):
@@ -215,6 +241,7 @@ def test_pipeline_end_to_end(tmp_path):
         assert (d / name).exists(), name
     result = json.loads((d / "result.json").read_text(encoding="utf-8"))
     assert "counts" in result and result["counts"]["corepoints"] > 0
+    assert result["vmax"] == 0.2
     assert result["registration"]["status"] == "applied"
     assert np.linalg.norm(result["registration"]["translation"]) > 0.02
     import laspy

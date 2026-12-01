@@ -9,7 +9,7 @@ import laspy
 import numpy as np
 
 from deform.change import (
-    choose_vmax,
+    DEFAULT_VMAX,
     colorize,
     extrema,
     m3c2,
@@ -235,9 +235,9 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
     tgt_g_roi_aligned = tgt_g_aligned[in_t]
     d_g, l_g, s_g = propagate_to_points(tgt_g_roi_aligned, core, deformation, lod, significant)
 
-    vmax_used = float(vmax) if vmax is not None else choose_vmax(deformation, significant)
+    vmax_used = float(vmax) if vmax is not None else DEFAULT_VMAX
     lod_med = float(np.nanmedian(lod[np.isfinite(lod)])) if np.isfinite(lod).any() else float("nan")
-    rgb_g = colorize(d_g, s_g, vmax_used, no_data_mask=~np.isfinite(d_g))
+    rgb_g = colorize(d_g, l_g, vmax_used, s_g, no_data_mask=~np.isfinite(d_g))
 
     # RoI 内全部去噪点
     tgt_roi_mask = _in_roi_mask(tgt_d[:, :2], origin2, w, h)
@@ -294,7 +294,7 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
         write_heatmap_las(
             stage / "05_corepoints.las",
             core + center,
-            colorize(deformation, significant, vmax_used),
+            colorize(deformation, lod, vmax_used, significant),
             np.full(len(core), 2, np.uint8),
             np.where(np.isfinite(deformation), deformation, 0.0),
             lod,

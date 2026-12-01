@@ -1,6 +1,6 @@
 # 面-两期山体形变
 
-基准期与目标期机载点云，按 RoI 裁剪后：去噪 → CSF 提地面 → 稳定区配准 → M3C2 沿法线测距。只把超过检测限的变化标为显著。正值向外/向上（暖色），负值向内/向下（冷色）。
+基准期与目标期机载点云，按 RoI 裁剪后：去噪 → CSF 提地面 → 稳定区配准 → M3C2 沿法线测距。正值向外/向上（暖色），负值向内/向下（冷色）。色相和深浅只表示位移米数，默认色尺 ±0.20 m。没过该点检测限的点发灰，不涂白。每期都用同一次首飞做 `--base`，米数才是相对首期的累计值。
 
 ## 环境
 
@@ -18,7 +18,7 @@ python -m deform --base 基准.las --target 目标.las --roi data/mountain_roi.j
 | 参数         | 作用                                                                       |
 | ---------- | ------------------------------------------------------------------------ |
 | `--buffer` | RoI 外扩缓冲带，默认 50 m，供配准用                                                   |
-| `--vmax`   | 色标半幅（米）；省略则按显著形变自动取                                                      |
+| `--vmax`   | 热图 RGB 的色尺（米），默认 0.20。多期对比用同一档                                           |
 | `--ground` | 地面提取：`iptd`、`tfmptd` 或 `csf`（默认）                                         |
 | `--params` | 覆盖 JSON，键为 `denoise` / `iptd` / `tfmptd` / `csf` / `register` / `change` |
 | `--stages` | 额外写出各阶段点云，供算法自查                                                          |
@@ -33,10 +33,10 @@ python -m deform --base 基准.las --target 目标.las --roi data/mountain_roi.j
 |---|---|
 | `ground_heatmap.las` | RoI 内地面点，RGB 为形变色 |
 | `roi_heatmap.las` | RoI 内全部点；非地面点为灰 |
-| `colorbar.png` | 距离与颜色 |
+| `colorbar.png` | 满色线性色尺。虚线是检测限中位数，饱和度在此处达到最大 |
 | `result.json` | 最大正/负形变及坐标、检测限、配准状态、点数、耗时 |
 
-两个 LAS 的坐标仍是目标期原始坐标。附加字段：`deformation`（米）、`lod`（米）、`significant`。
+两个 LAS 的坐标仍是目标期原始坐标。附加字段：`deformation`（米）、`lod`（米）、`significant`。页面换档（±5 cm、±20 cm、±1 m、±5 m）时读 `deformation` 重上色，不要按单期重新拉伸。RGB 只烘焙默认档或 `--vmax` 指定的那一档。
 
 `--stages` 时多一个 `stages/`：`01_clip_*`、`02_denoise_*`、`03_ground_*`、`04_registered_target`（已变到基准期坐标系）、`05_corepoints`（带形变字段）。
 
