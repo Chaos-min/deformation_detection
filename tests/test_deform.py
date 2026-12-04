@@ -39,6 +39,20 @@ def make_ground_only(seed=0, density=30.0, noise=0.005):
     return np.c_[xy, terrain(*xy.T) + rng.normal(0, noise, n)]
 
 
+def test_sample_band_keeps_box_and_drops_canopy():
+    from deform.pipeline import _sample_band
+
+    xyz = np.array([
+        [0.01, 0.01, 0.0],
+        [0.02, 0.02, 0.08],
+        [0.03, 0.03, 2.0],
+        [1.0, 1.0, 5.0],
+    ])
+    out = _sample_band(xyz, 0.1)
+    zs = set(np.round(out[:, 2], 5))
+    assert zs == {0.0, 0.08, 5.0}
+
+
 def test_denoise_removes_isolated_outliers_and_keeps_sparse_ground():
     from deform.denoise import denoise
 
@@ -241,7 +255,7 @@ def test_pipeline_end_to_end(tmp_path):
         assert (d / name).exists(), name
     result = json.loads((d / "result.json").read_text(encoding="utf-8"))
     assert "counts" in result and result["counts"]["corepoints"] > 0
-    assert result["vmax"] == 0.2
+    assert result["vmax"] == 1.0
     assert result["registration"]["status"] == "applied"
     assert np.linalg.norm(result["registration"]["translation"]) > 0.02
     import laspy

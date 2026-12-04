@@ -14,7 +14,9 @@ def main(argv=None):
     p.add_argument("--roi", required=True, help="mountain_roi.json")
     p.add_argument("--out", required=True, help="输出目录")
     p.add_argument("--buffer", type=float, default=50.0, help="RoI 外扩缓冲带（米）")
-    p.add_argument("--vmax", type=float, default=None, help="热图 RGB 的色尺，默认 0.20")
+    p.add_argument("--grid", type=float, default=0.25, help="热图平面抽稀间距（米）。0 关闭，默认 0.25")
+    p.add_argument("--sample", type=float, default=0.1, help="去噪前平面格（米）。每格留最低点和 0.25 m 内最高点。0 关闭")
+    p.add_argument("--vmax", type=float, default=None, help="热图 RGB 的色尺（米），默认 1")
     p.add_argument("--params", default=None, help="参数覆盖 JSON")
     p.add_argument("--stages", action="store_true", help="额外写出各阶段点云到 <out>/<id>/stages/")
     p.add_argument("--ground", choices=("iptd", "tfmptd", "csf"), default="csf",
@@ -35,6 +37,8 @@ def main(argv=None):
             params=params,
             save_stages=args.stages,
             ground=args.ground,
+            grid=args.grid,
+            sample=args.sample,
         )
     except DeformError as e:
         print(f"error: {e}", file=sys.stderr)

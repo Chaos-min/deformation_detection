@@ -15,6 +15,7 @@ from deform.change import (
     m3c2,
     propagate_to_points,
     voxel_corepoints,
+    voxel_keep_indices,
     write_colorbar,
 )
 from deform.denoise import denoise
@@ -154,7 +155,26 @@ DEFAULT_PARAMS = {"denoise": {}, "iptd": {}, "tfmptd": {}, "csf": {}, "register"
 _GROUND = {"iptd": iptd, "tfmptd": tfmptd, "csf": csf_ground}
 
 
-def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, params=None, save_stages=False, ground="csf"):
+def _sample_band(xyz, cell, band=0.25):
+    """每格留最低点，以及高出最低点不超过 band 的最高点。树冠丢掉，坑底和矮盒子留下。"""
+    if cell <= 0 or len(xyz) < 2:
+        return xyz
+    ij = np.floor((xyz[:, :2] - xyz[:, :2].min(0)) / cell).astype(np.int64)
+    key = ij[:, 0] * (int(ij[:, 1].max()) + 1) + ij[:, 1]
+    order = np.lexsort((xyz[:, 2], key))
+    ks = key[order]
+    first = np.r_[True, ks[1:] != ks[:-1]]
+    cuts = np.flatnonzero(first)
+    zs = xyz[order, 2]
+    limit = np.repeat(zs[cuts] + band, np.diff(np.r_[cuts, len(order)]))
+    pos = np.arange(len(order))
+    pos[zs > limit] = -1
+    last = np.maximum.reduceat(pos, cuts)
+    keep = np.unique(np.concatenate([order[cuts], order[last[last >= 0]]]))
+    return xyz[keep]
+
+
+def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, params=None, save_stages=False, ground="csf", grid=0.25, sample=0.1):
     params = _merge_params(DEFAULT_PARAMS, params)
     timings, warnings = {}, []
     center = np.asarray(roi["center"], float)
@@ -183,6 +203,10 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
 
     base_local = base_xyz - center
     tgt_local = tgt_xyz - center
+    sample_used = float(sample) if sample and sample > 0 else 0.0
+    if sample_used:
+        base_local = _sample_band(base_local, sample_used)
+        tgt_local = _sample_band(tgt_local, sample_used)
 
     t0 = time.perf_counter()
     keep_b = denoise(base_local, **params["denoise"])
@@ -233,26 +257,59 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
 
     tgt_g_roi = tgt_g[in_t]
     tgt_g_roi_aligned = tgt_g_aligned[in_t]
-    d_g, l_g, s_g = propagate_to_points(tgt_g_roi_aligned, core, deformation, lod, significant)
-
     vmax_used = float(vmax) if vmax is not None else DEFAULT_VMAX
     lod_med = float(np.nanmedian(lod[np.isfinite(lod)])) if np.isfinite(lod).any() else float("nan")
-    rgb_g = colorize(d_g, l_g, vmax_used, s_g, no_data_mask=~np.isfinite(d_g))
+    grid_used = float(grid) if grid > 0 else 0.0
 
-    # RoI 内全部去噪点
-    tgt_roi_mask = _in_roi_mask(tgt_d[:, :2], origin2, w, h)
-    all_xyz = tgt_d[tgt_roi_mask] + center
-    ground_in_roi = g_t[tgt_roi_mask]
-    d_all = np.full(len(all_xyz), np.nan)
-    l_all = np.full(len(all_xyz), np.nan)
-    s_all = np.zeros(len(all_xyz), bool)
-    rgb_all = np.full((len(all_xyz), 3), 128, np.uint8)
-    d_all[ground_in_roi] = d_g
-    l_all[ground_in_roi] = l_g
-    s_all[ground_in_roi] = s_g
-    rgb_all[ground_in_roi] = rgb_g
+    if grid_used == 0.0:
+        d_g, l_g, s_g = propagate_to_points(tgt_g_roi_aligned, core, deformation, lod, significant)
+        rgb_g = colorize(d_g, l_g, vmax_used, s_g, no_data_mask=~np.isfinite(d_g))
 
-    ground_xyz = tgt_g_roi + center
+        # RoI 内全部去噪点
+        tgt_roi_mask = _in_roi_mask(tgt_d[:, :2], origin2, w, h)
+        all_xyz = tgt_d[tgt_roi_mask] + center
+        ground_in_roi = g_t[tgt_roi_mask]
+        d_all = np.full(len(all_xyz), np.nan)
+        l_all = np.full(len(all_xyz), np.nan)
+        s_all = np.zeros(len(all_xyz), bool)
+        rgb_all = np.full((len(all_xyz), 3), 128, np.uint8)
+        d_all[ground_in_roi] = d_g
+        l_all[ground_in_roi] = l_g
+        s_all[ground_in_roi] = s_g
+        rgb_all[ground_in_roi] = rgb_g
+
+        ground_xyz = tgt_g_roi + center
+    else:
+        # 写出前抽稀。核心点并入地面热图，极值坐标仍是热图里的点。
+        core_idx = voxel_keep_indices(tgt_g_roi_aligned[:, :2], core_voxel)
+        ground_idx = np.unique(np.concatenate([
+            voxel_keep_indices(tgt_g_roi[:, :2], grid_used),
+            core_idx,
+        ]))
+        d_g, l_g, s_g = propagate_to_points(
+            tgt_g_roi_aligned[ground_idx], core, deformation, lod, significant,
+        )
+        rgb_g = colorize(d_g, l_g, vmax_used, s_g, no_data_mask=~np.isfinite(d_g))
+        ground_xyz = tgt_g_roi[ground_idx] + center
+
+        tgt_roi_mask = _in_roi_mask(tgt_d[:, :2], origin2, w, h)
+        ng_local = tgt_d[tgt_roi_mask][~g_t[tgt_roi_mask]]
+        if len(ng_local):
+            ng_local = ng_local[voxel_keep_indices(ng_local[:, :2], grid_used)]
+        ng_xyz = ng_local + center
+        n_g = len(ground_xyz)
+        all_xyz = np.vstack([ground_xyz, ng_xyz]) if len(ng_xyz) else ground_xyz
+        d_all = np.full(len(all_xyz), np.nan)
+        l_all = np.full(len(all_xyz), np.nan)
+        s_all = np.zeros(len(all_xyz), bool)
+        rgb_all = np.full((len(all_xyz), 3), 128, np.uint8)
+        ground_in_roi = np.zeros(len(all_xyz), bool)
+        ground_in_roi[:n_g] = True
+        d_all[:n_g] = d_g
+        l_all[:n_g] = l_g
+        s_all[:n_g] = s_g
+        rgb_all[:n_g] = rgb_g
+
     write_heatmap_las(
         out_roi / "ground_heatmap.las",
         ground_xyz,
@@ -273,7 +330,10 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
         s_all.astype(np.uint8),
         tgt_meta,
     )
-    write_colorbar(out_roi / "colorbar.png", vmax_used, lod_med)
+    try:
+        write_colorbar(out_roi / "colorbar.png", vmax_used, lod_med)
+    except OSError as e:
+        warnings.append(f"colorbar: {e}")
 
     stage_files = []
     if save_stages:
@@ -327,6 +387,8 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
             "significant": int(significant.sum()),
         },
         "ground_method": ground,
+        "grid": grid_used,
+        "sample": sample_used,
         "vmax": vmax_used,
         "params": params,
         "timings": timings,
@@ -337,11 +399,12 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
     return result
 
 
-def run(base_las, target_las, roi_json, out_dir, buffer=50.0, vmax=None, params=None, save_stages=False, ground="csf"):
+def run(base_las, target_las, roi_json, out_dir, buffer=50.0, vmax=None, params=None, save_stages=False, ground="csf", grid=0.25, sample=0.1):
     return [
         process_roi(
             base_las, target_las, roi, out_dir,
             buffer=buffer, vmax=vmax, params=params, save_stages=save_stages, ground=ground,
+            grid=grid, sample=sample,
         )
         for roi in load_rois(roi_json)
     ]

@@ -14,6 +14,16 @@ def voxel_corepoints(xyz, voxel=0.25):
     return xyz[np.sort(idx)]
 
 
+def voxel_keep_indices(xy, voxel):
+    """每个平面格保留第一个点的下标。格网规则与 voxel_corepoints 相同。"""
+    xy = np.asarray(xy)
+    if len(xy) == 0:
+        return np.zeros(0, np.int64)
+    ij = np.floor((xy[:, :2] - xy[:, :2].min(0)) / voxel).astype(np.int64)
+    _, idx = np.unique(ij, axis=0, return_index=True)
+    return np.sort(idx)
+
+
 def stable_registration_error(deformation):
     """配准误差只从形变最集中的那一半点上估计。
 
@@ -89,8 +99,8 @@ def propagate_to_points(points, corepoints, deformation, lod, significant, max_d
     return out_d, out_l, out_s
 
 
-# 热图 RGB 的色尺。页面可改用 0.05 / 1 / 5，同一时间序列必须同一档。
-DEFAULT_VMAX = 0.20
+# 热图 RGB 的色尺（米）。页面可改用 0.05 / 0.20 / 5，同一时间序列必须同一档。
+DEFAULT_VMAX = 1.0
 # 留下一点色相，避免被看成无数据。发灰只表示没过该点检测限。
 SAT_MIN = 0.35
 
@@ -155,7 +165,7 @@ def write_colorbar(path, vmax, lod_median=None):
             font = font_manager.FontProperties(fname=fp)
             break
 
-    use_cm = vmax <= DEFAULT_VMAX + 1e-9
+    use_cm = vmax <= 0.20 + 1e-9
     scale = 100.0 if use_cm else 1.0
     unit = "厘米" if use_cm else "米"
     half = vmax * scale

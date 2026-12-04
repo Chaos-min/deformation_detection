@@ -63,7 +63,7 @@ def _above_tin(xyz, anchors, query):
 
 
 def csf_ground(xyz, cloth_resolution=0.5, rigidness=1, time_step=0.65, class_threshold=0.5,
-               iterations=500, slope_smooth=True, cell=0.5, veg_cut=0.3, restore_dist=0.4):
+               iterations=500, slope_smooth=True, cell=0.5, veg_cut=0.25, restore_dist=0.4):
     """返回地面点掩码。veg_cut 是允许高出局部最低地面的高度，再高就当矮植被。"""
     xyz = np.asarray(xyz, float)
     mask = _csf(xyz, cloth_resolution, rigidness, time_step, class_threshold, iterations, slope_smooth)
