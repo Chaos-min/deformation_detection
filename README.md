@@ -51,3 +51,6 @@ python tests/validate_real.py --full   # 跑真实全流程
 ```
 
 裸露平缓面的检测限大约 4–5 cm，植被陡坡更差。RoI 连同缓冲带一起移动时测不出来。
+
+## feature/las-ground-classfication
+给出一种新的地面点提取方法。
