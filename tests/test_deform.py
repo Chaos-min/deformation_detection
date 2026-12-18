@@ -314,3 +314,73 @@ def test_cls_takes_class2_before_sample(tmp_path):
     assert near(probe), "class 2 应留在抽稀之后"
     assert not near(noise[0]), "更低的 class 7 不应进入地面"
     assert not near(veg[0]), "class 1 不应进入地面"
+
+
+def test_polygon_clip_drops_notch_and_keeps_buffer_ring(tmp_path):
+    """凹多边形：缺口里的点丢掉，边上的点留在核心，缓冲距离内的点只留在环带。"""
+    from deform.pipeline import _core_mask, _prepare_roi, _read_roi
+
+    poly = [
+        [0, 0], [10, 0], [10, 3], [4, 3], [4, 7], [10, 7], [10, 10], [0, 10],
+    ]
+    region = _prepare_roi({"polygon": poly + [poly[0]]})
+    assert len(region["polygon"]) == 8
+    xyz = np.array([
+        [1.0, 5.0, 1.0],    # 多边形内
+        [5.0, 0.0, 1.0],    # 底边上
+        [10.4, 1.0, 1.0],   # 边界外 0.4 m
+        [8.0, 5.0, 1.0],    # 缺口内，离边 2 m
+        [11.0, 11.0, 1.0],  # 外接矩形加缓冲的角，离顶点约 1.41 m
+    ])
+    path = tmp_path / "pts.las"
+    _write_xyz_las(path, xyz)
+    got = _read_roi(path, region, buffer=1.0)
+    xy = got[:, :2]
+
+    def has(x, y):
+        return np.hypot(xy[:, 0] - x, xy[:, 1] - y).min() < 0.01
+
+    assert has(1, 5) and has(5, 0) and has(10.4, 1)
+    assert not has(8, 5) and not has(11, 11)
+    core = _core_mask(got[:, :2] - region["origin"][:2], region)
+    core_xy = xy[core]
+    assert np.hypot(core_xy[:, 0] - 1, core_xy[:, 1] - 5).min() < 0.01
+    assert np.hypot(core_xy[:, 0] - 5, core_xy[:, 1] - 0).min() < 0.01
+    assert np.hypot(core_xy[:, 0] - 10.4, core_xy[:, 1] - 1).min() > 0.01
+
+
+def test_polygon_coverage_counts_cell_centers():
+    from deform.pipeline import _coverage_polygon
+
+    poly = np.array([[0, 0], [3, 0], [3, 3], [0, 3]], float)
+    cov = _coverage_polygon(np.array([[0.5, 0.5, 0.0]]), poly)
+    assert abs(cov - 1.0 / 9.0) < 1e-9
+
+
+def test_polygon_roi_does_not_need_center(tmp_path):
+    from deform.pipeline import DeformError, process_roi
+
+    xs = np.arange(0.2, 4.0, 0.2)
+    xx, yy = np.meshgrid(xs, xs)
+    xyz = np.column_stack([xx.ravel(), yy.ravel(), np.zeros(xx.size)])
+    cls = np.full(len(xyz), 2, np.uint8)
+    base, target = tmp_path / "base.las", tmp_path / "target.las"
+    _write_xyz_las(base, xyz, cls)
+    _write_xyz_las(target, xyz, cls)
+    roi = {"target_id": "poly", "polygon": [[0, 0], [4, 0], [4, 4], [0, 4]]}
+    try:
+        process_roi(str(base), str(target), roi, str(tmp_path / "out"), buffer=1.0, sample=0)
+    except DeformError as e:
+        assert "too few" in str(e)
+    else:
+        raise AssertionError("地面点不足 1000 时应失败")
+
+
+def test_mountain_roi_file_parses():
+    from deform.pipeline import _prepare_roi, load_rois
+
+    path = Path(__file__).resolve().parents[1] / "data" / "mountain_roi.json"
+    rois = load_rois(path)
+    region = _prepare_roi(rois[0])
+    assert rois[0]["target_id"] == "mountain_A"
+    assert len(region["polygon"]) == 14

@@ -25,7 +25,7 @@ python -m deform --base 基准.las --target 目标.las --roi data/mountain_roi.j
 | `--params` | 覆盖 JSON，键为 `denoise` / `iptd` / `tfmptd` / `csf` / `register` / `change` |
 | `--stages` | 额外写出各阶段点云，供算法自查                                                          |
 
-`roi.json` 可以是一个对象或对象列表（多个山体逐个处理）。`w` 为东西向全长，`h` 为南北向全长；`l` 不参与裁剪。
+`roi.json` 可以是一个对象或对象列表（多个山体逐个处理）。`polygon` 为按边界顺序排列的平面顶点 `[x, y]`（米，与 LAS 同一坐标系），多边形内所有高度都保留，`--buffer` 是到边界的水平距离。没有 `polygon` 时仍用 `center`、`w`（东西向全长）、`h`（南北向全长）的轴对齐矩形。`l` 和 `center_axis` 不参与裁剪。
 
 ## 输出
 

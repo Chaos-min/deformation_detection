@@ -59,11 +59,9 @@ def read_header_meta(las_path):
         }
 
 
-def read_clipped_xyz(las_path, center, w, h, buffer, chunk_size=4_000_000, classification=False):
-    """分块读取，返回 RoI 外扩 buffer 水平范围内的 xyz。classification=True 时一并返回分类值。"""
-    center = np.asarray(center, float)
-    half = np.array([w / 2 + buffer, h / 2 + buffer])
-    lo, hi = center[:2] - half, center[:2] + half
+def _read_window(las_path, lo, hi, chunk_size=4_000_000, classification=False):
+    """分块读取，返回水平窗口内的 xyz。classification=True 时一并返回分类值。"""
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
     parts, classes = [], []
     with laspy.open(las_path) as reader:
         for pts in reader.chunk_iterator(chunk_size):
@@ -82,6 +80,134 @@ def read_clipped_xyz(las_path, center, w, h, buffer, chunk_size=4_000_000, class
     return xyz
 
 
+def read_clipped_xyz(las_path, center, w, h, buffer, chunk_size=4_000_000, classification=False):
+    """轴对齐矩形外扩 buffer 后的水平范围。"""
+    center = np.asarray(center, float)
+    half = np.array([w / 2 + buffer, h / 2 + buffer])
+    return _read_window(las_path, center[:2] - half, center[:2] + half, chunk_size, classification)
+
+
+def _clean_polygon(raw):
+    """闭合环的平面顶点。丢掉连续重复点和首尾重复点，Z 不参与。"""
+    poly = np.asarray(raw, np.float64)
+    if poly.ndim != 2 or poly.shape[1] < 2 or poly.shape[0] < 3:
+        raise DeformError("polygon needs at least 3 [x, y] vertices")
+    xy = poly[:, :2]
+    keep = np.ones(len(xy), dtype=bool)
+    keep[1:] = np.diff(xy, axis=0).any(axis=1)
+    xy = xy[keep]
+    if len(xy) >= 2 and np.array_equal(xy[0], xy[-1]):
+        xy = xy[:-1]
+    if len(xy) < 3:
+        raise DeformError("polygon needs at least 3 distinct vertices")
+    area2 = np.dot(xy[:, 0], np.roll(xy[:, 1], -1)) - np.dot(xy[:, 1], np.roll(xy[:, 0], -1))
+    if area2 == 0.0:
+        raise DeformError("polygon has no area")
+    return xy
+
+
+def _prepare_roi(roi):
+    """polygon 优先。否则用 center、w、h 的轴对齐矩形。局部原点：多边形用顶点平均，Z 取 0。"""
+    if "polygon" in roi:
+        poly = _clean_polygon(roi["polygon"])
+        origin = np.array([poly[:, 0].mean(), poly[:, 1].mean(), 0.0])
+        return {
+            "polygon": poly,
+            "poly_local": poly - origin[:2],
+            "origin": origin,
+            "w": None,
+            "h": None,
+        }
+    try:
+        center = np.asarray(roi["center"], np.float64)
+        w, h = float(roi["w"]), float(roi["h"])
+    except KeyError as e:
+        raise DeformError("roi needs polygon or center, w, h") from e
+    if center.shape != (3,):
+        raise DeformError("center must be [x, y, z]")
+    return {"polygon": None, "poly_local": None, "origin": center, "w": w, "h": h}
+
+
+def _ring_edges(poly):
+    x0, y0 = poly[:, 0], poly[:, 1]
+    x1, y1 = np.roll(x0, -1), np.roll(y0, -1)
+    ok = (x0 != x1) | (y0 != y1)
+    return x0[ok], y0[ok], x1[ok], y1[ok]
+
+
+def _segment_distance(xy, x0, y0, x1, y1):
+    """每个点到各边的最短水平距离。边数是手填的，按边循环，避免 (点数 × 边数) 的大数组。"""
+    xy = np.asarray(xy, np.float64)
+    dmin = np.full(len(xy), np.inf)
+    for ax, ay, bx, by in zip(x0, y0, x1, y1):
+        abx, aby = bx - ax, by - ay
+        ab2 = abx * abx + aby * aby
+        if ab2 == 0.0:
+            continue
+        t = ((xy[:, 0] - ax) * abx + (xy[:, 1] - ay) * aby) / ab2
+        np.clip(t, 0.0, 1.0, out=t)
+        dmin = np.minimum(dmin, np.hypot(xy[:, 0] - (ax + t * abx), xy[:, 1] - (ay + t * aby)))
+    return dmin
+
+
+def _points_in_polygon(xy, poly, edge_eps=1e-4):
+    """偶奇规则。边界算在内：离边不超过 edge_eps 米的点也算内部。"""
+    xy = np.asarray(xy, np.float64)
+    if xy.ndim == 1:
+        xy = xy.reshape(1, -1)
+    xy = xy[:, :2]
+    n = len(xy)
+    if n == 0:
+        return np.zeros(0, dtype=bool)
+    x0, y0, x1, y1 = _ring_edges(poly)
+    inside = np.zeros(n, dtype=bool)
+    for s in range(0, n, 100_000):
+        pts = xy[s:s + 100_000]
+        px, py = pts[:, 0:1], pts[:, 1:2]
+        cond = (y0 > py) != (y1 > py)
+        denom = y1 - y0
+        xint = x0 + (py - y0) * (x1 - x0) / np.where(denom == 0.0, 1.0, denom)
+        inside[s:s + len(pts)] = (np.count_nonzero(cond & (px < xint), axis=1) & 1).astype(bool)
+    outside = ~inside
+    if edge_eps > 0 and outside.any():
+        inside[outside] = _segment_distance(xy[outside], x0, y0, x1, y1) <= edge_eps
+    return inside
+
+
+def _in_polygon_buffer(xy, poly, buffer):
+    """多边形内部，或到边界的水平距离不超过 buffer。"""
+    inside = _points_in_polygon(xy, poly)
+    if buffer <= 0 or len(xy) == 0 or inside.all():
+        return inside
+    outside = ~inside
+    inside[outside] = _segment_distance(xy[outside], *_ring_edges(poly)) <= buffer
+    return inside
+
+
+def _read_roi(las_path, region, buffer, chunk_size=4_000_000, classification=False):
+    """矩形仍按轴对齐外扩。多边形先用外接矩形粗筛，再丢掉离边界超过 buffer 的点。"""
+    if region["polygon"] is None:
+        return read_clipped_xyz(
+            las_path, region["origin"], region["w"], region["h"], buffer, chunk_size, classification,
+        )
+    poly = region["polygon"]
+    got = _read_window(las_path, poly.min(0) - buffer, poly.max(0) + buffer, chunk_size, classification)
+    xyz, cls = got if classification else (got, None)
+    if len(xyz) == 0:
+        return got
+    keep = _in_polygon_buffer(xyz[:, :2], poly, buffer)
+    if classification:
+        return xyz[keep], cls[keep]
+    return xyz[keep]
+
+
+def _core_mask(xy, region):
+    """核心区：矩形用局部坐标下的轴对齐框，多边形用偶奇规则。不含缓冲环。"""
+    if region["polygon"] is None:
+        return _in_roi_mask(xy, np.zeros(2), region["w"], region["h"])
+    return _points_in_polygon(xy, region["poly_local"])
+
+
 def _in_roi_mask(xy, center_xy, w, h):
     return (np.abs(xy[:, 0] - center_xy[0]) <= w / 2) & (np.abs(xy[:, 1] - center_xy[1]) <= h / 2)
 
@@ -97,6 +223,36 @@ def _coverage(xy, center, w, h, cell=1.0):
     if len(ij) == 0:
         return 0.0
     return np.unique(ij, axis=0).shape[0] / float(nx * ny)
+
+
+def _coverage_polygon(xy, poly, cell=1.0):
+    """分母是格心落在多边形内的 1 m 格，分子是其中有点的格。"""
+    xy = np.asarray(xy, np.float64)
+    if xy.ndim == 1 or len(xy) == 0:
+        return 0.0
+    xy = xy[:, :2]
+    origin = np.floor(poly.min(0) / cell) * cell
+    nx = int(np.floor((poly[:, 0].max() - origin[0]) / cell)) + 1
+    ny = int(np.floor((poly[:, 1].max() - origin[1]) / cell)) + 1
+    if nx <= 0 or ny <= 0:
+        return 0.0
+    xs = origin[0] + (np.arange(nx) + 0.5) * cell
+    ys = origin[1] + (np.arange(ny) + 0.5) * cell
+    gx, gy = np.meshgrid(xs, ys, indexing="ij")
+    cell_in = _points_in_polygon(np.column_stack([gx.ravel(), gy.ravel()]), poly)
+    n_cells = int(cell_in.sum())
+    if n_cells == 0:
+        return 0.0
+    m = _points_in_polygon(xy, poly)
+    if not m.any():
+        return 0.0
+    ij = np.floor((xy[m] - origin) / cell).astype(np.int64)
+    ok = (ij[:, 0] >= 0) & (ij[:, 0] < nx) & (ij[:, 1] >= 0) & (ij[:, 1] < ny)
+    ij = ij[ok]
+    if len(ij) == 0:
+        return 0.0
+    occupied = np.unique(ij[:, 0] * ny + ij[:, 1])
+    return int(cell_in[occupied].sum()) / float(n_cells)
 
 
 def write_heatmap_las(path, xyz, rgb, classification, deformation, lod, significant, header_meta):
@@ -183,8 +339,8 @@ def _sample_band(xyz, cell, band=0.25):
 def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, params=None, save_stages=False, ground="cls", grid=0.25, sample=0.1):
     params = _merge_params(DEFAULT_PARAMS, params)
     timings, warnings = {}, []
-    center = np.asarray(roi["center"], float)
-    w, h = float(roi["w"]), float(roi["h"])
+    region = _prepare_roi(roi)
+    center = region["origin"]
     target_id = str(roi.get("target_id", "roi"))
     out_roi = Path(out_dir) / target_id
     out_roi.mkdir(parents=True, exist_ok=True)
@@ -193,13 +349,13 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
     base_meta = read_header_meta(base_las)
     tgt_meta = read_header_meta(target_las)
     if ground == "cls":
-        base_xyz, base_cls = read_clipped_xyz(base_las, center, w, h, buffer, classification=True)
-        tgt_xyz, tgt_cls = read_clipped_xyz(target_las, center, w, h, buffer, classification=True)
+        base_xyz, base_cls = _read_roi(base_las, region, buffer, classification=True)
+        tgt_xyz, tgt_cls = _read_roi(target_las, region, buffer, classification=True)
     else:
         if ground not in _GROUND:
             raise DeformError(f"unknown ground filter: {ground}")
-        base_xyz = read_clipped_xyz(base_las, center, w, h, buffer)
-        tgt_xyz = read_clipped_xyz(target_las, center, w, h, buffer)
+        base_xyz = _read_roi(base_las, region, buffer)
+        tgt_xyz = _read_roi(target_las, region, buffer)
     timings["read"] = time.perf_counter() - t0
 
     if len(base_xyz) == 0 or len(tgt_xyz) == 0:
@@ -207,7 +363,10 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
     if base_meta.get("crs_wkt") and tgt_meta.get("crs_wkt") and base_meta["crs_wkt"] != tgt_meta["crs_wkt"]:
         raise DeformError("base and target CRS differ")
 
-    cov = _coverage(tgt_xyz, center, w, h)
+    if region["polygon"] is None:
+        cov = _coverage(tgt_xyz, center, region["w"], region["h"])
+    else:
+        cov = _coverage_polygon(tgt_xyz, region["polygon"])
     if cov < 0.5:
         raise DeformError(f"{target_id}: target coverage {cov:.1%} < 50%")
     if cov < 1.0 - 1e-6:
@@ -243,9 +402,8 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
         timings[ground] = time.perf_counter() - t0
     ref_g, tgt_g = base_d[g_b], tgt_d[g_t]
 
-    origin2 = np.zeros(2)
-    in_b = _in_roi_mask(ref_g[:, :2], origin2, w, h)
-    in_t = _in_roi_mask(tgt_g[:, :2], origin2, w, h)
+    in_b = _core_mask(ref_g[:, :2], region)
+    in_t = _core_mask(tgt_g[:, :2], region)
     if in_b.sum() < 1000 or in_t.sum() < 1000:
         raise DeformError(
             f"{target_id}: ground points in RoI too few (base={int(in_b.sum())}, target={int(in_t.sum())})"
@@ -286,7 +444,7 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
         rgb_g = colorize(d_g, l_g, vmax_used, s_g, no_data_mask=~np.isfinite(d_g))
 
         # RoI 内全部去噪点
-        tgt_roi_mask = _in_roi_mask(tgt_d[:, :2], origin2, w, h)
+        tgt_roi_mask = _core_mask(tgt_d[:, :2], region)
         all_xyz = tgt_d[tgt_roi_mask] + center
         ground_in_roi = g_t[tgt_roi_mask]
         d_all = np.full(len(all_xyz), np.nan)
@@ -312,7 +470,7 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
         rgb_g = colorize(d_g, l_g, vmax_used, s_g, no_data_mask=~np.isfinite(d_g))
         ground_xyz = tgt_g_roi[ground_idx] + center
 
-        tgt_roi_mask = _in_roi_mask(tgt_d[:, :2], origin2, w, h)
+        tgt_roi_mask = _core_mask(tgt_d[:, :2], region)
         ng_local = tgt_d[tgt_roi_mask][~g_t[tgt_roi_mask]]
         if len(ng_local):
             ng_local = ng_local[voxel_keep_indices(ng_local[:, :2], grid_used)]
