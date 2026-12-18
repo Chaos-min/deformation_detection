@@ -59,21 +59,27 @@ def read_header_meta(las_path):
         }
 
 
-def read_clipped_xyz(las_path, center, w, h, buffer, chunk_size=4_000_000):
-    """分块读取，返回 RoI 外扩 buffer 水平范围内的 xyz。"""
+def read_clipped_xyz(las_path, center, w, h, buffer, chunk_size=4_000_000, classification=False):
+    """分块读取，返回 RoI 外扩 buffer 水平范围内的 xyz。classification=True 时一并返回分类值。"""
     center = np.asarray(center, float)
     half = np.array([w / 2 + buffer, h / 2 + buffer])
     lo, hi = center[:2] - half, center[:2] + half
-    parts = []
+    parts, classes = [], []
     with laspy.open(las_path) as reader:
         for pts in reader.chunk_iterator(chunk_size):
             x, y, z = np.asarray(pts.x), np.asarray(pts.y), np.asarray(pts.z)
             m = (x >= lo[0]) & (x <= hi[0]) & (y >= lo[1]) & (y <= hi[1])
             if m.any():
                 parts.append(np.column_stack([x[m], y[m], z[m]]))
+                if classification:
+                    classes.append(np.asarray(pts.classification)[m])
     if not parts:
-        return np.zeros((0, 3), float)
-    return np.vstack(parts)
+        xyz = np.zeros((0, 3), float)
+        return (xyz, np.zeros(0, np.uint8)) if classification else xyz
+    xyz = np.vstack(parts)
+    if classification:
+        return xyz, np.concatenate(classes).astype(np.uint8, copy=False)
+    return xyz
 
 
 def _in_roi_mask(xy, center_xy, w, h):
@@ -174,7 +180,7 @@ def _sample_band(xyz, cell, band=0.25):
     return xyz[keep]
 
 
-def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, params=None, save_stages=False, ground="csf", grid=0.25, sample=0.1):
+def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, params=None, save_stages=False, ground="cls", grid=0.25, sample=0.1):
     params = _merge_params(DEFAULT_PARAMS, params)
     timings, warnings = {}, []
     center = np.asarray(roi["center"], float)
@@ -186,8 +192,14 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
     t0 = time.perf_counter()
     base_meta = read_header_meta(base_las)
     tgt_meta = read_header_meta(target_las)
-    base_xyz = read_clipped_xyz(base_las, center, w, h, buffer)
-    tgt_xyz = read_clipped_xyz(target_las, center, w, h, buffer)
+    if ground == "cls":
+        base_xyz, base_cls = read_clipped_xyz(base_las, center, w, h, buffer, classification=True)
+        tgt_xyz, tgt_cls = read_clipped_xyz(target_las, center, w, h, buffer, classification=True)
+    else:
+        if ground not in _GROUND:
+            raise DeformError(f"unknown ground filter: {ground}")
+        base_xyz = read_clipped_xyz(base_las, center, w, h, buffer)
+        tgt_xyz = read_clipped_xyz(target_las, center, w, h, buffer)
     timings["read"] = time.perf_counter() - t0
 
     if len(base_xyz) == 0 or len(tgt_xyz) == 0:
@@ -203,6 +215,12 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
 
     base_local = base_xyz - center
     tgt_local = tgt_xyz - center
+    if ground == "cls":
+        # 抽稀留每格最低点。class 2 必须先取，否则更低的噪声点会把地面点挤出格子。
+        t0 = time.perf_counter()
+        base_local = base_local[base_cls == 2]
+        tgt_local = tgt_local[tgt_cls == 2]
+        timings["cls"] = time.perf_counter() - t0
     sample_used = float(sample) if sample and sample > 0 else 0.0
     if sample_used:
         base_local = _sample_band(base_local, sample_used)
@@ -214,13 +232,15 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
     timings["denoise"] = time.perf_counter() - t0
     base_d, tgt_d = base_local[keep_b], tgt_local[keep_t]
 
-    if ground not in _GROUND:
-        raise DeformError(f"unknown ground filter: {ground}")
-    filt = _GROUND[ground]
-    t0 = time.perf_counter()
-    g_b = filt(base_d, **params[ground])
-    g_t = filt(tgt_d, **params[ground])
-    timings[ground] = time.perf_counter() - t0
+    if ground == "cls":
+        g_b = np.ones(len(base_d), bool)
+        g_t = np.ones(len(tgt_d), bool)
+    else:
+        filt = _GROUND[ground]
+        t0 = time.perf_counter()
+        g_b = filt(base_d, **params[ground])
+        g_t = filt(tgt_d, **params[ground])
+        timings[ground] = time.perf_counter() - t0
     ref_g, tgt_g = base_d[g_b], tgt_d[g_t]
 
     origin2 = np.zeros(2)
@@ -399,7 +419,7 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
     return result
 
 
-def run(base_las, target_las, roi_json, out_dir, buffer=50.0, vmax=None, params=None, save_stages=False, ground="csf", grid=0.25, sample=0.1):
+def run(base_las, target_las, roi_json, out_dir, buffer=50.0, vmax=None, params=None, save_stages=False, ground="cls", grid=0.25, sample=0.1):
     return [
         process_roi(
             base_las, target_las, roi, out_dir,

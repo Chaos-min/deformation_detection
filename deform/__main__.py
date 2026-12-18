@@ -19,8 +19,8 @@ def main(argv=None):
     p.add_argument("--vmax", type=float, default=None, help="热图 RGB 的色尺（米），默认 1")
     p.add_argument("--params", default=None, help="参数覆盖 JSON")
     p.add_argument("--stages", action="store_true", help="额外写出各阶段点云到 <out>/<id>/stages/")
-    p.add_argument("--ground", choices=("iptd", "tfmptd", "csf"), default="csf",
-                   help="地面提取：iptd、tfmptd 或多尺度布料 csf，默认 IPTD")
+    p.add_argument("--ground", choices=("cls", "iptd", "tfmptd", "csf"), default="cls",
+                   help="地面提取：cls 为 LAS classification=2，或 iptd、tfmptd、csf。默认 cls")
     args = p.parse_args(argv)
 
     params = None

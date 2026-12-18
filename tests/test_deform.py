@@ -161,7 +161,7 @@ def test_colorize_scale_is_meters_and_lod_only_drops_saturation():
     assert tuple(empty[0]) == (80, 80, 80)
 
 
-def _write_xyz_las(path, xyz):
+def _write_xyz_las(path, xyz, classification=None):
     import laspy
 
     header = laspy.LasHeader(point_format=3, version="1.2")
@@ -169,6 +169,8 @@ def _write_xyz_las(path, xyz):
     header.offsets = np.floor(xyz.min(0))
     las = laspy.LasData(header)
     las.x, las.y, las.z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+    if classification is not None:
+        las.classification = np.asarray(classification, np.uint8)
     las.write(str(path))
 
 
@@ -239,7 +241,7 @@ def test_pipeline_end_to_end(tmp_path):
     roi_path.write_text(json.dumps(roi), encoding="utf-8")
     out = tmp_path / "out"
 
-    # 合成场景缓冲带可以小一些；IPTD 用默认
+    # 合成场景没有 classification=2，显式走 CSF，避免默认 cls 把地面点滤空
     results = run(
         str(base),
         str(target),
@@ -248,6 +250,7 @@ def test_pipeline_end_to_end(tmp_path):
         buffer=5.0,
         params={"register": {"supervoxel_resolution": 3.0, "max_rotation_deg": 1.0}},
         save_stages=True,
+        ground="csf",
     )
     assert len(results) == 1
     d = out / "syn_A"
@@ -267,3 +270,47 @@ def test_pipeline_end_to_end(tmp_path):
         assert np.linalg.norm(pts - xyz, axis=1).min() < 0.002, xyz
     for name in result["stages"]:
         assert (d / name).exists(), name
+
+
+def test_cls_takes_class2_before_sample(tmp_path):
+    """同格里更低的非地面点不能挤掉 class 2。不传 ground 时默认是 cls。"""
+    from deform.pipeline import run
+
+    xx, yy = np.meshgrid(np.arange(40) * 0.4, np.arange(30) * 0.4)
+    xy = np.column_stack([xx.ravel(), yy.ravel()])
+    hole = (np.abs(xy[:, 0] - 4.0) < 1e-6) & (np.abs(xy[:, 1] - 4.0) < 1e-6)
+    ground = np.column_stack([xy[~hole], np.full((~hole).sum(), 10.0)])
+    probe = ground[np.argmin((ground[:, 0] - 10.0) ** 2 + (ground[:, 1] - 8.0) ** 2)]
+    noise = np.array([[probe[0] + 0.02, probe[1] + 0.02, 9.0]])
+    veg = np.array([[xy[hole][0, 0], xy[hole][0, 1], 15.0]])
+    xyz = np.vstack([ground, noise, veg])
+    origin = xyz[:, :2].min(0)
+    cell = np.floor((np.vstack([probe[:2], noise[0, :2]]) - origin) / 0.1).astype(int)
+    assert np.array_equal(cell[0], cell[1]), "探针和噪声必须落在同一个抽稀格，否则测不到顺序"
+    cls = np.r_[np.full(len(ground), 2, np.uint8), np.array([7, 1], np.uint8)]
+
+    base, target = tmp_path / "base.las", tmp_path / "target.las"
+    _write_xyz_las(base, xyz, cls)
+    _write_xyz_las(target, xyz, cls)
+    roi_path = tmp_path / "roi.json"
+    roi_path.write_text(json.dumps({
+        "target_id": "cls_A",
+        "center": [8.0, 6.0, 10.0],
+        "w": 16.0,
+        "h": 12.0,
+        "l": 10.0,
+    }), encoding="utf-8")
+    out = tmp_path / "out"
+    results = run(str(base), str(target), str(roi_path), str(out), buffer=1.0, save_stages=True)
+    assert results[0]["ground_method"] == "cls"
+
+    import laspy
+    cloud = laspy.read(out / "cls_A" / "stages" / "03_ground_base.las")
+    pts = np.column_stack([np.asarray(cloud.x), np.asarray(cloud.y), np.asarray(cloud.z)])
+
+    def near(p):
+        return np.linalg.norm(pts - np.asarray(p, float), axis=1).min() < 0.01
+
+    assert near(probe), "class 2 应留在抽稀之后"
+    assert not near(noise[0]), "更低的 class 7 不应进入地面"
+    assert not near(veg[0]), "class 1 不应进入地面"

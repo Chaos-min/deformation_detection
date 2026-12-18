@@ -153,7 +153,9 @@ def run_pipeline(density, seed):
         }
         (tmp / "roi.json").write_text(__import__("json").dumps(roi), encoding="utf-8")
         t0 = time.perf_counter()
-        result = process_roi(tmp / "base.las", tmp / "target.las", roi, tmp / "out", buffer=5.0)
+        result = process_roi(
+            tmp / "base.las", tmp / "target.las", roi, tmp / "out", buffer=5.0, ground="csf",
+        )
         elapsed = time.perf_counter() - t0
         reg = result["registration"]
         import laspy

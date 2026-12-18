@@ -1,6 +1,6 @@
 # 面-两期山体形变
 
-基准期与目标期机载点云，按 RoI 裁剪后：去噪 → CSF 提地面 → 稳定区配准 → M3C2 沿法线测距。正值向外/向上（暖色），负值向内/向下（冷色）。色相和深浅只表示位移米数，默认色尺 ±1 m。没过该点检测限的点发灰，不涂白。每期都用同一次首飞做 `--base`，米数才是相对首期的累计值。
+基准期与目标期机载点云，按 RoI 裁剪后：默认取 classification=2 的地面点，再抽稀、去噪，然后稳定区配准，M3C2 沿法线测距。正值向外/向上（暖色），负值向内/向下（冷色）。色相和深浅只表示位移米数，默认色尺 ±1 m。没过该点检测限的点发灰，不涂白。每期都用同一次首飞做 `--base`，米数才是相对首期的累计值。
 
 ## 环境
 
@@ -21,7 +21,7 @@ python -m deform --base 基准.las --target 目标.las --roi data/mountain_roi.j
 | `--sample` | 去噪前平面格（米），默认 0.1。每格留最低点和高出不超过 0.25 m 的最高点。`0` 关闭          |
 | `--grid`   | 热图平面抽稀间距（米），默认 0.25。`0` 关闭。不参与 M3C2                                      |
 | `--vmax`   | 热图 RGB 的色尺（米），默认 1。多期对比用同一档                                              |
-| `--ground` | 地面提取：`iptd`、`tfmptd` 或 `csf`（默认）                                         |
+| `--ground` | 地面提取：`cls`（默认，LAS classification=2）、`iptd`、`tfmptd` 或 `csf`            |
 | `--params` | 覆盖 JSON，键为 `denoise` / `iptd` / `tfmptd` / `csf` / `register` / `change` |
 | `--stages` | 额外写出各阶段点云，供算法自查                                                          |
 
@@ -52,5 +52,4 @@ python tests/validate_real.py --full   # 跑真实全流程
 
 裸露平缓面的检测限大约 4–5 cm，植被陡坡更差。RoI 连同缓冲带一起移动时测不出来。
 
-## feature/las-ground-classfication
-给出一种新的地面点提取方法。
+`cls` 先保留 classification=2，再抽稀、去噪。`iptd`、`tfmptd`、`csf` 仍是先抽稀、去噪，再提取地面。没有 class 2 的 LAS 会因地面点不足 1000 而失败，这时显式传 `--ground csf`。
