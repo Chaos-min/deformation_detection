@@ -374,9 +374,13 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
 
     base_local = base_xyz - center
     tgt_local = tgt_xyz - center
+    tgt_ng = None
     if ground == "cls":
         # 抽稀留每格最低点。class 2 必须先取，否则更低的噪声点会把地面点挤出格子。
+        # 非地面点留给 roi_heatmap：只留 RoI 核心，不走 sample/去噪。
         t0 = time.perf_counter()
+        ng = tgt_local[tgt_cls != 2]
+        tgt_ng = ng[_core_mask(ng[:, :2], region)] if len(ng) else ng
         base_local = base_local[base_cls == 2]
         tgt_local = tgt_local[tgt_cls == 2]
         timings["cls"] = time.perf_counter() - t0
@@ -457,6 +461,13 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
         rgb_all[ground_in_roi] = rgb_g
 
         ground_xyz = tgt_g_roi + center
+        if tgt_ng is not None and len(tgt_ng):
+            all_xyz = np.vstack([all_xyz, tgt_ng + center])
+            d_all = np.r_[d_all, np.full(len(tgt_ng), np.nan)]
+            l_all = np.r_[l_all, np.full(len(tgt_ng), np.nan)]
+            s_all = np.r_[s_all, np.zeros(len(tgt_ng), bool)]
+            rgb_all = np.vstack([rgb_all, np.full((len(tgt_ng), 3), 128, np.uint8)])
+            ground_in_roi = np.r_[ground_in_roi, np.zeros(len(tgt_ng), bool)]
     else:
         # 写出前抽稀。核心点并入地面热图，极值坐标仍是热图里的点。
         core_idx = voxel_keep_indices(tgt_g_roi_aligned[:, :2], core_voxel)
@@ -470,8 +481,11 @@ def process_roi(base_las, target_las, roi, out_dir, buffer=50.0, vmax=None, para
         rgb_g = colorize(d_g, l_g, vmax_used, s_g, no_data_mask=~np.isfinite(d_g))
         ground_xyz = tgt_g_roi[ground_idx] + center
 
-        tgt_roi_mask = _core_mask(tgt_d[:, :2], region)
-        ng_local = tgt_d[tgt_roi_mask][~g_t[tgt_roi_mask]]
+        if tgt_ng is not None:
+            ng_local = tgt_ng
+        else:
+            tgt_roi_mask = _core_mask(tgt_d[:, :2], region)
+            ng_local = tgt_d[tgt_roi_mask][~g_t[tgt_roi_mask]]
         if len(ng_local):
             ng_local = ng_local[voxel_keep_indices(ng_local[:, :2], grid_used)]
         ng_xyz = ng_local + center
